@@ -136,8 +136,11 @@ SNIPE_MAX_SPREAD = 0.04  # bid/ask gap must be tight so you can actually get out
 SNIPE_COOLDOWN = 60      # seconds between snipes in one window
 SNIPE_MAX_PER_WINDOW = 2
 SNIPE_STOP = 0.08        # PAID/EXIT alert if the exit price falls this far under entry
-SNIPE_FLIP_FAIR = 0.40   # REVERSED alert if the model's chance for your side drops under this...
-SNIPE_FLIP_CONFIRM = 2.0 # ...and stays there this many seconds
+SNIPE_FAKE_FAIR = 0.50   # if the model's chance for your side dips under this (other side ahead), say FAKE + HOLD...
+SNIPE_FAKE_CONFIRM = 2.0 # ...once it has stayed there this many seconds
+SNIPE_FAKE_RESET = 0.05  # re-arm the FAKE/HOLD alert once your side is back above SNIPE_FAKE_FAIR + this
+SNIPE_FLIP_FAIR = 0.30   # REVERSED (real exit) alert only if the model's chance for your side drops under this...
+SNIPE_FLIP_CONFIRM = 5.0 # ...and stays there this many seconds
 SNIPE_TIME_CHECK = 90    # with this many secs left, say whether your snipe side is still on the right side
 SNIPE_CAPTURE = 0.6      # PAID target: the price has closed 60% of the gap between your entry and the model's fair value
 SNIPE_PROOF_N = 100
@@ -1326,7 +1329,8 @@ class Bot:
         self.snipe_last[tk] = now_t
         self.snipe_n[tk] = self.snipe_n.get(tk, 0) + 1
         self.snipe_pos[tk] = {"name": name, "cost": cost, "fair": fair, "t": now_t, "strength": score,
-                              "peak": exit_bid, "below_since": None, "told_end": False, "told_flip": False}
+                              "peak": exit_bid, "below_since": None, "told_end": False, "told_flip": False,
+                              "fake_since": None, "told_fake": False}
         spot_move = spot - spot0
         kmove_txt = f"UP price {(ya0 + yb0) / 2:.0%} -> {(ya + yb) / 2:.0%} in {now_t - t0:.0f}s"
         print(f"[{stamp()}] SNIPE {name} {tk} strength={score} cost={cost:.2f} fair={fair:.2f} edge={edge:+.2f}")
@@ -1376,7 +1380,26 @@ class Bot:
                    f"The mispricing was wrong. Cut it. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
             self.snipe_pos.pop(tk, None)
             return
-        # held side turned against you: the model now gives it under 40% (confirmed for 2s)
+        # Other side pulls ahead but only a little (your side between SNIPE_FLIP_FAIR and SNIPE_FAKE_FAIR):
+        # usually a fake-out, so tell them to HOLD instead of sell.
+        if fair_now is not None and SNIPE_FLIP_FAIR <= fair_now < SNIPE_FAKE_FAIR:
+            pos["fake_since"] = pos.get("fake_since") or now_t
+            if now_t - pos["fake_since"] >= SNIPE_FAKE_CONFIRM and not pos.get("told_fake"):
+                pos["told_fake"] = True
+                notify(f"✋ {dot_of(name)} {LABEL} FAKE {other}: HOLD {name}",
+                       f"The BTC model has {other} slightly ahead ({1 - fair_now:.0%} vs {fair_now:.0%} for {name}), "
+                       f"but that gap is within normal noise. This looks like a fake {other}. "
+                       f"HOLD {name}, don't sell on this.\n"
+                       f"Now ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c). "
+                       f"You'll get a SNIPE REVERSED alert only if it's real (your side under {SNIPE_FLIP_FAIR:.0%} for "
+                       f"{SNIPE_FLIP_CONFIRM:.0f}s), or the stop at {stop * 100:.0f}c hits.\n"
+                       f"{mins(secs)} left | spot ${spot:,.2f} vs strike ${float(m['floor_strike']):,.2f}. Alert only.")
+                print(f"[{stamp()}] SNIPE FAKE {other} (HOLD {name}) {tk} fair_now={fair_now:.2f}")
+        else:
+            pos["fake_since"] = None
+            if fair_now is not None and fair_now >= SNIPE_FAKE_FAIR + SNIPE_FAKE_RESET:
+                pos["told_fake"] = False
+        # held side turned against you for real: the model gives it under SNIPE_FLIP_FAIR (confirmed for SNIPE_FLIP_CONFIRM s)
         if fair_now is not None and fair_now < SNIPE_FLIP_FAIR:
             pos["below_since"] = pos["below_since"] or now_t
             if now_t - pos["below_since"] >= SNIPE_FLIP_CONFIRM and not pos["told_flip"]:
@@ -1391,9 +1414,12 @@ class Bot:
             pos["below_since"] = None
         if secs <= SNIPE_TIME_CHECK and not pos["told_end"]:
             pos["told_end"] = True
-            if fair_now is not None and fair_now < 0.5:
+            if fair_now is not None and fair_now < SNIPE_FLIP_FAIR:
                 msg = (f"WRONG SIDE: the model gives {name} only {fair_now:.0%} now. Sell at ~{exit_bid * 100:.0f}c "
                        f"unless you accept a likely loss at settlement.")
+            elif fair_now is not None and fair_now < SNIPE_FAKE_FAIR:
+                msg = (f"Close call: the model gives {name} {fair_now:.0%}, so {other} is only slightly ahead. "
+                       f"That's within noise, so HOLD is reasonable. Or sell at ~{exit_bid * 100:.0f}c to lock it in.")
             else:
                 msg = (f"Still on the right side: the model gives {name} {fair_now:.0%}. " if fair_now is not None else "")
                 msg += f"Sell now at ~{exit_bid * 100:.0f}c, or hold to settlement (pays 100c if {name} wins, 0 if not)."
