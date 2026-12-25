@@ -36,6 +36,7 @@ import http.client
 import json
 import math
 import os
+import queue
 import socket
 import statistics
 import threading
@@ -63,7 +64,9 @@ FEED_GAP = {"coinbase": 0.25, "kraken": 1.0, "bitstamp": 0.5, "gemini": 1.0}
 # ---- settings ----
 STAKE_USD = 5.0
 SETTLE_AVG_SECS = 60        # VERIFY on Kalshi: seconds averaged at settlement (0 = single price)
-MIN_SECS, MAX_SECS = 15, 240  # only trade late, when the settlement average is mostly determined
+MIN_SECS = 15
+MAX_SECS = int(os.environ.get("CALL_START_SECS", "240"))   # main call window opens with this many seconds left (default 4 min). Try 180 or 120 to call later; compare the records
+# (MAX_SECS = only trade late, when the settlement average is mostly determined)
 MIN_EDGE = 0.05             # blended edge after fee must beat this
 MAX_EDGE = 0.25             # larger "edges" are almost always bad data
 MIN_PRICE, MAX_PRICE = 0.10, 0.92
@@ -130,17 +133,36 @@ SNIPE_LOOKBACK = 20      # compare the Kalshi price now with ~20 seconds ago
 SNIPE_MOVE_MIN = 0.05    # the Kalshi price must have moved 5+ points MORE than the BTC model says it should
 SNIPE_MIN_EDGE = 0.10    # the cheap side must be underpriced by 10+ points after fees (raw BTC model)
 SNIPE_MAX_EDGE = 0.35    # a bigger "edge" is almost always bad data: no snipe
-SNIPE_CONFIRM_SECS = 3.0 # the mispricing must persist this long before the alert goes out
+SNIPE_CONFIRM_SECS = float(os.environ.get("SNIPE_CONFIRM_SECS", "2.0"))  # mispricing must persist this long before the alert goes out (was 3.0; lower = faster alerts but more false snipes)
 SNIPE_MIN_PRICE, SNIPE_MAX_PRICE = 0.10, 0.90
 SNIPE_MAX_SPREAD = 0.04  # bid/ask gap must be tight so you can actually get out
 SNIPE_COOLDOWN = 60      # seconds between snipes in one window
 SNIPE_MAX_PER_WINDOW = 2
 SNIPE_STOP = 0.08        # PAID/EXIT alert if the exit price falls this far under entry
+SNIPE_CHASE_MAX = 0.03   # buy limit = alert price + this; if the ask is already above it, skip the snipe
+# ---- "sweet spot" filter: no call while the price is running ----
+ALERT_RUN_SECS = 6.0     # look at how far this side's ask moved over the last this-many seconds...
+ALERT_RUN_MAX = 0.05     # ...and if it moved this much (up OR down), the price is running: followers would arrive late
+ALERT_RUN_WAIT = 8.0     # a snipe waits this long for the price to settle, then is dropped
+CALL_WAIT_STILL = os.environ.get("CALL_WAIT_STILL", "1") != "0"   # main call waits for the price to settle (0 = old behavior)
+CALL_FORCE_SECS = 150    # ...but is sent anyway once this few seconds are left, so every round still gets a call
+CALL_CHASE_MAX = 0.03    # main call shows a max price = call price + this
+# ---- optional AUTO-TRADING of snipes on YOUR Kalshi account ----
+# Only runs when the bot is started with --demo (fake money) or --live (real money). A plain dry run never places orders.
+# Turn it off without touching code: set AUTO_SNIPE=0. Alerts to the group are unchanged either way.
+AUTO_SNIPE = os.environ.get("AUTO_SNIPE", "1") != "0"
+AUTO_SNIPE_STAKE_USD = float(os.environ.get("AUTO_SNIPE_STAKE_USD", "0.30"))      # max spend per snipe
+AUTO_SNIPE_MAX_LOSS_USD = float(os.environ.get("AUTO_SNIPE_MAX_LOSS_USD", "2.00"))  # stop auto-buying after losing this much today
+AUTO_EXIT_SLIP = 0.03    # when auto-selling, accept up to this much worse than the current quote so the sale actually fills
+AUTO_EXIT_TRIES = 3      # sell attempts before telling you to finish by hand
 SNIPE_FAKE_FAIR = 0.50   # if the model's chance for your side dips under this (other side ahead), say FAKE + HOLD...
 SNIPE_FAKE_CONFIRM = 2.0 # ...once it has stayed there this many seconds
 SNIPE_FAKE_RESET = 0.05  # re-arm the FAKE/HOLD alert once your side is back above SNIPE_FAKE_FAIR + this
 SNIPE_FLIP_FAIR = 0.30   # REVERSED (real exit) alert only if the model's chance for your side drops under this...
-SNIPE_FLIP_CONFIRM = 5.0 # ...and stays there this many seconds
+SNIPE_FLIP_CONFIRM = 3.0 # ...and stays there this many seconds
+SNIPE_LATE_SECS = 180    # in the last 3 minutes there is no time to recover: no HOLD alerts, and exits come sooner
+SNIPE_LATE_FLIP_FAIR = 0.45     # late window: REVERSED if the model gives your side under this...
+SNIPE_LATE_FLIP_CONFIRM = 2.0   # ...for this many seconds
 SNIPE_TIME_CHECK = 90    # with this many secs left, say whether your snipe side is still on the right side
 SNIPE_CAPTURE = 0.6      # PAID target: the price has closed 60% of the gap between your entry and the model's fair value
 SNIPE_PROOF_N = 100
@@ -552,6 +574,16 @@ def streak_text(seq):
 
 
 # ---------- ledger: tracks every trade to settlement and runs the proof gate ----------
+def snipe_pnls(cost, limit, exit_bid=None, won=None):
+    """Approximate profit per contract for a follower who bought at the alert price vs at the max price.
+    Sold at exit_bid, or held to settlement (won True/False). Fees are approximate (see FEE_RATE)."""
+    def one(p):
+        if exit_bid is not None:
+            return exit_bid - p - fee(p) - fee(exit_bid)
+        return (1.0 if won else 0.0) - p - fee(p)
+    return one(cost), one(limit)
+
+
 class Ledger:
     def __init__(self, api):
         self.api, self.lock = api, threading.Lock()
@@ -559,6 +591,8 @@ class Ledger:
         self.open_n, self.open_hit = 0, 0
         self.calls, self.call_seq, self.scalp_seq = {}, [], []
         self.snipe_seq = []
+        self.call_pa, self.call_pm = [], []      # profit per contract on main calls: at the call price / at the max price
+        self.snipe_pa, self.snipe_pl = [], []    # same for snipes: at the alert price / at the max price
         self.pnl, self.bm, self.bk, self.nb = [], 0.0, 0.0, 0
         try:
             with open(CALIB_LOG) as f:
@@ -572,6 +606,12 @@ class Ledger:
                         self.scalp_seq.append(int(r["scalp_hit"]))
                     if r.get("snipe_hit") is not None:
                         self.snipe_seq.append(int(r["snipe_hit"]))
+                    if r.get("snipe_pnl_alert") is not None and r.get("snipe_pnl_limit") is not None:
+                        self.snipe_pa.append(r["snipe_pnl_alert"])
+                        self.snipe_pl.append(r["snipe_pnl_limit"])
+                    if r.get("call_pnl_alert") is not None and r.get("call_pnl_max") is not None:
+                        self.call_pa.append(r["call_pnl_alert"])
+                        self.call_pm.append(r["call_pnl_max"])
                     if r.get("open_hit") is not None:
                         self.open_n += 1
                         self.open_hit += int(r["open_hit"])
@@ -592,6 +632,11 @@ class Ledger:
     def add_call(self, tk, side, conf):
         self.calls[tk] = {"side": side, "conf": round(conf, 4)}
 
+    def set_call_price(self, tk, price, cmax):
+        """Remember the price the call was made at and its max price, so the result can show what a follower earned."""
+        if tk in self.calls:
+            self.calls[tk].update(price=round(price, 4), cmax=round(cmax, 4))
+
     def record_scalp(self, tk, hit, how):
         """Log a finished scalp (take-profit = win, cut = loss, or judged at settlement). Returns record text."""
         with self.lock:
@@ -601,18 +646,28 @@ class Ledger:
                              "scalp_hit": 1 if hit else 0, "how": how})
         return txt
 
-    def record_snipe(self, tk, hit, how, strength=None):
-        """Log a finished snipe (graded by profit at exit, or by settlement). Returns record text."""
+    def record_snipe(self, tk, hit, how, strength=None, pnl_alert=None, pnl_limit=None):
+        """Log a finished snipe (graded by profit at exit, or by settlement). Returns record text.
+        pnl_alert / pnl_limit = profit per contract if bought at the alert price / at the max price."""
         with self.lock:
             self.snipe_seq.append(1 if hit else 0)
+            if pnl_alert is not None and pnl_limit is not None:
+                self.snipe_pa.append(pnl_alert)
+                self.snipe_pl.append(pnl_limit)
             txt = self.snipe_record()
-        log_line(CALIB_LOG, {"t": datetime.now(timezone.utc).isoformat(), "market": tk,
-                             "snipe_hit": 1 if hit else 0, "how": how, "strength": strength})
+        rec = {"t": datetime.now(timezone.utc).isoformat(), "market": tk,
+               "snipe_hit": 1 if hit else 0, "how": how, "strength": strength}
+        if pnl_alert is not None and pnl_limit is not None:
+            rec["snipe_pnl_alert"], rec["snipe_pnl_limit"] = round(pnl_alert, 4), round(pnl_limit, 4)
+        log_line(CALIB_LOG, rec)
         return txt
 
     def snipe_record(self):
         n = len(self.snipe_seq)
         base = streak_text(self.snipe_seq)
+        if self.snipe_pa:
+            base += (f" | avg per contract {sum(self.snipe_pa) / len(self.snipe_pa) * 100:+.1f}c at alert price, "
+                     f"{sum(self.snipe_pl) / len(self.snipe_pl) * 100:+.1f}c at max price (n={len(self.snipe_pa)})")
         if n < SNIPE_PROOF_N:
             return f"{base} | UNPROVEN ({n}/{SNIPE_PROOF_N} snipes needed before this means anything)"
         return base
@@ -686,6 +741,19 @@ class Ledger:
                 ctxt = streak_text(self.call_seq)
             lines.append(f"{mark(chit)} Call: {call['side']} at {call['conf']:.0%} "
                          f"{'WON' if chit else 'LOST'} (ended {result.upper()})\nCalls: {ctxt}")
+            if call.get("price") is not None and call.get("cmax") is not None:
+                won = 1.0 if chit else 0.0
+                pa = won - call["price"] - fee(call["price"])
+                pmx = won - call["cmax"] - fee(call["cmax"])
+                rec["call_pnl_alert"], rec["call_pnl_max"] = round(pa, 4), round(pmx, 4)
+                with self.lock:
+                    self.call_pa.append(pa)
+                    self.call_pm.append(pmx)
+                    n_p = len(self.call_pa)
+                    avg_a, avg_m = sum(self.call_pa) / n_p * 100, sum(self.call_pm) / n_p * 100
+                lines.append(f"This call per contract: {pa * 100:+.0f}c if bought at the call price "
+                             f"({call['price'] * 100:.0f}c), {pmx * 100:+.0f}c at the max price ({call['cmax'] * 100:.0f}c)\n"
+                             f"Average over {n_p} calls: {avg_a:+.1f}c at call price, {avg_m:+.1f}c at max price")
         if opn:
             hit = (opn["side"] == "UP") == (y == 1.0)
             rec["open_call"], rec["open_hit"] = opn, int(hit)
@@ -702,7 +770,8 @@ class Ledger:
                          f"{'WON' if shit else 'LOST'}\nScalps: {stxt}")
         if open_snipe:
             nhit = (open_snipe["name"] == "UP") == (y == 1.0)
-            ntxt = self.record_snipe(tk, nhit, "settlement", open_snipe.get("strength"))
+            sp_a, sp_l = snipe_pnls(open_snipe["cost"], open_snipe.get("limit", open_snipe["cost"]), won=nhit)
+            ntxt = self.record_snipe(tk, nhit, "settlement", open_snipe.get("strength"), sp_a, sp_l)
             lines.append(f"{mark(nhit)} Snipe held to settlement: {dot_of(open_snipe['name'])} {open_snipe['name']} "
                          f"{'WON' if nhit else 'LOST'} (ended {result.upper()})\nSnipes: {ntxt}")
         log_line(CALIB_LOG, rec)
@@ -726,30 +795,93 @@ def log_line(path, rec):
         f.write(json.dumps(rec) + "\n")
 
 
-_pending = []
+_pending = []          # one threading.Event per queued Telegram message (set once it has been sent or has failed)
+_tg_lock = threading.Lock()
+_tg_workers = {}       # chat id -> queue of messages for that chat's worker thread
+TG_KEEPALIVE_SECS = 20
+
+
+def _tg_worker(token, cid, q):
+    """One thread per chat. It keeps a warm HTTPS connection to Telegram (no new TLS handshake per alert) and sends
+    to its chat in parallel with the other chats. When idle it pings Telegram so the connection stays open."""
+    while True:
+        try:
+            item = q.get(timeout=TG_KEEPALIVE_SECS)
+        except queue.Empty:
+            item = None
+        try:
+            if item is None:
+                request("api.telegram.org", "GET", f"/bot{token}/getMe")
+                continue
+            text, done, queued_at = item
+            try:
+                body = json.dumps({"chat_id": cid, "text": text}).encode()
+                for attempt in (0, 1):
+                    try:
+                        request("api.telegram.org", "POST", f"/bot{token}/sendMessage",
+                                {"Content-Type": "application/json"}, body)
+                        # timing log: how long from "alert queued" to "Telegram confirmed it" (grep the log for "alert timing")
+                        print(f"[{stamp()}] alert timing: Telegram confirmed in {(time.time() - queued_at) * 1000:.0f} ms | "
+                              f"chat {cid} | {text.splitlines()[0][:50]}")
+                        break
+                    except RuntimeError as e:
+                        if "HTTP 429" in str(e) and attempt == 0:
+                            time.sleep(1.0)       # Telegram asked us to slow down once; retry
+                            continue
+                        raise
+            except Exception as e:
+                print(f"[{stamp()}] could not send alert to {cid}: {e}")
+            finally:
+                done.set()
+        except Exception as e:
+            print(f"[{stamp()}] telegram keepalive error: {e}")
+
+
+def _tg_queue(token, cid):
+    with _tg_lock:
+        q = _tg_workers.get(cid)
+        if q is None:
+            q = _tg_workers[cid] = queue.Queue()
+            threading.Thread(target=_tg_worker, args=(token, cid, q), daemon=True).start()
+        return q
+
+
+def _tg_send(chat_ids, text, block=False):
+    token = os.environ.get("TELEGRAM_TOKEN")
+    if not token:
+        return
+    events = []
+    for cid in chat_ids:
+        done = threading.Event()
+        events.append(done)
+        _tg_queue(token, cid).put((text, done, time.time()))
+    with _tg_lock:
+        _pending[:] = [e for e in _pending if not e.is_set()] + events
+    if block:
+        end = time.time() + 10
+        for e in events:
+            e.wait(max(0.0, end - time.time()))
+
+
+def tg_warm():
+    """Open the Telegram connections at startup so the first alert of the day is as fast as the rest."""
+    token = os.environ.get("TELEGRAM_TOKEN")
+    if not token:
+        return
+    ids = [c.strip() for c in (os.environ.get("TELEGRAM_CHAT_ID") or "").split(",") if c.strip()]
+    owner = (os.environ.get("OWNER_CHAT_ID") or "").strip()
+    if owner and owner not in ids:
+        ids.append(owner)
+    for cid in ids:
+        _tg_queue(token, cid).put(None)      # None = just ping Telegram (opens the connection)
 
 
 def notify(title, message, block=False):
     token, chat = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not (token and chat):
         return
-
-    def send():
-        for cid in [c.strip() for c in chat.split(",") if c.strip()]:
-            try:
-                body = json.dumps({"chat_id": cid, "text": f"{title}\n{message}"}).encode()
-                urllib.request.urlopen(urllib.request.Request(
-                    f"https://api.telegram.org/bot{token}/sendMessage", data=body, method="POST",
-                    headers={"Content-Type": "application/json"}), timeout=10).close()
-            except Exception as e:
-                print(f"[{stamp()}] could not send alert: {e}")
-
-    if block:
-        send()
-    else:
-        t = threading.Thread(target=send, daemon=True)
-        t.start()
-        _pending.append(t)
+    ids = [c.strip() for c in chat.split(",") if c.strip()]
+    _tg_send(ids, f"{title}\n{message}", block)
 
 
 def side_note(title, message, block=False):
@@ -760,10 +892,23 @@ def side_note(title, message, block=False):
         notify(title, message, block)
 
 
+def notify_owner(title, message, block=False):
+    """Your own auto-trade messages. Goes to OWNER_CHAT_ID (your private chat) if set, otherwise to the normal chat(s)
+    so a failed order or a sale that needs finishing by hand is never silent."""
+    token, owner = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("OWNER_CHAT_ID")
+    print(f"[{stamp()}] (auto) {title} | {message.splitlines()[0] if message else ''}")
+    if not (token and owner):
+        return notify(title, message, block)
+
+    _tg_send([owner.strip()], f"{title}\n{message}", block)
+
+
 def flush_alerts(timeout=15):
     end = time.time() + timeout
-    for t in _pending:
-        t.join(max(0.0, end - time.time()))
+    with _tg_lock:
+        waiting = list(_pending)
+    for e in waiting:
+        e.wait(max(0.0, end - time.time()))
 
 
 def load_state():
@@ -929,7 +1074,8 @@ class Bot:
                 self.coinflip.discard(tk)
                 side_note(f"\u2705 Kalshi {LABEL}: RISK DROPPED", f"{lean_tag(snap['p_blend'])[0]}\n"
                        f"{mins(snap['secs_left'])} left. This was a coin flip earlier; it is a firmer call now.")
-            if tk not in self.called:               # one call per window, as soon as it is inside the trading window
+            if tk not in self.called and not self.hold_call(tk, side_now, snap["secs_left"], now_t):
+                # one call per window, once it is inside the trading window and the price is not running
                 self.called.add(tk)
                 self.ledger.add_call(tk, side_now, conf_now)
                 flip = conf_now < 0.60
@@ -948,9 +1094,12 @@ class Bot:
                 rec_txt = streak_text(self.ledger.call_seq) if n_calls else "no results yet"
                 skip = ("\n\u23F8\uFE0F SKIP: too close to a coin flip. Only the next alert matters if it firms up."
                         if flip else "")
+                cmax = math.floor(min(0.95, price + CALL_CHASE_MAX) * 100 + 1e-9) / 100
+                self.ledger.set_call_price(tk, price, cmax)
                 notify(f"{dot_of(side_now)} {LABEL} MAIN CALL \u00B7 {arrow} {side_now}",
                        f"{tier} \u00B7 {conf_now:.0%} win chance ({1 - conf_now:.0%} risk)\n"
                        f"{side_now} @ {price * 100:.0f}c \u00B7 {mins(snap['secs_left'])} left | wins {100 - price * 100:.0f}c, loses {price * 100:.0f}c\n"
+                       f"MAX PRICE {cmax * 100:.0f}c: if the ask is already higher when you open Kalshi, SKIP it.\n"
                        f"Spot ${spot:,.2f} vs strike ${snap['strike']:,.2f} ({spot - snap['strike']:+,.0f})\n"
                        f"Record: {rec_txt} (n={n_calls})" + skip + "\nAlert only, no order placed.")
         tries, next_try = self.attempts.get(tk, (0, 0.0))
@@ -1228,7 +1377,9 @@ class Bot:
         against = rname == "TRENDING" and rdir != s["name"]    # cheap side is against a steady trend
         swing_ok, swing_txt = self.swing_proof(tk, s["name"], now_t)
         fair_ok = s["p_side"] >= s["target"]          # model must value this side at/above the exit price
-        enter = (s["enter"] and rname == "CHOPPY" and tk not in self.surged and swing_ok and fair_ok)
+        scalp_running, scalp_move = self.price_running(tk, s["name"], now_t)
+        enter = (s["enter"] and rname == "CHOPPY" and tk not in self.surged and swing_ok and fair_ok
+                 and not scalp_running)      # no entry while this side's price is running: followers would arrive late
         lean_dot = "\U0001F7E2" if lean_side == "UP" else "\U0001F534"
         common = (f"Flip risk: {1 - lean_conf:.0%} | flipped {flips}x\nMarket: {self.regime_label()}\n"
                   f"\u2694\uFE0F Pressure: {self.press_line()}\n"
@@ -1261,6 +1412,9 @@ class Bot:
                     extra = f"\nNo proven swing yet ({swing_txt}), so no entry."
                 elif not fair_ok:
                     extra = "\nModel doesn't value this side up at the exit price, so no entry."
+                elif scalp_running:
+                    extra = (f"\nPrice is running ({scalp_move * 100:+.0f}c in {ALERT_RUN_SECS:.0f}s): no entry, "
+                             f"too late to follow. Waiting for it to settle.")
                 else:
                     extra = "\nMarket isn't clearly choppy, so no entry."
             elif not s["enter"]:
@@ -1268,6 +1422,25 @@ class Bot:
             # the lean goes first (title + first line) so the phone preview shows the favored side, not the cheap one
             side_note(f"{LABEL} pulse | LEAN {lean_dot} {lean_side} {lean_conf:.0%}",
                    f"Lean: {lean_txt}\n{self.verdict_line()}\n{common}{extra}")
+
+    def price_running(self, tk, name, now_t):
+        """(running, move): did this side's ask move ALERT_RUN_MAX or more (either direction) in the last
+        ALERT_RUN_SECS seconds? A running price means people reading the alert arrive after the move."""
+        asks = [(t, ya if name == "UP" else na) for t, k, sp, ya, yb, na in self.snipe_hist
+                if k == tk and now_t - t <= ALERT_RUN_SECS and (ya if name == "UP" else na) > 0]
+        if len(asks) < 2:
+            return False, 0.0
+        move = asks[-1][1] - asks[0][1]
+        return abs(move) >= ALERT_RUN_MAX, move
+
+    def hold_call(self, tk, side, secs_left, now_t):
+        """True while the main call should wait because the price is running (until CALL_FORCE_SECS are left)."""
+        if not CALL_WAIT_STILL or secs_left <= CALL_FORCE_SECS:
+            return False
+        running, move = self.price_running(tk, side, now_t)
+        if running:
+            self._say("run" + tk, f"main call waiting: {side} price moved {move * 100:+.0f}c in {ALERT_RUN_SECS:.0f}s", every=10)
+        return running
 
     def snipe_check(self, m, spot, sigma, now_t):
         """Unexpected SNIPE: the Kalshi price jumped by more than BTC's own move can explain, and one side is
@@ -1321,29 +1494,127 @@ class Bot:
         first = self.snipe_pending.setdefault((tk, name), now_t)
         if now_t - first < SNIPE_CONFIRM_SECS:
             return
+        running, move = self.price_running(tk, name, now_t)
+        if running:                      # the price is moving fast right now: wait for it to settle, or drop this snipe
+            if now_t - first > SNIPE_CONFIRM_SECS + ALERT_RUN_WAIT:
+                self.snipe_pending.pop((tk, name), None)
+                print(f"[{stamp()}] SNIPE {name} {tk} dropped: price ran {move * 100:+.0f}c in {ALERT_RUN_SECS:.0f}s, too late to follow")
+            return
         self.snipe_pending.pop((tk, name), None)
         score = snipe_strength(edge, unexplained, ya - yb, secs)
         label = strength_label(score)
         exit_bid = (yb if name == "UP" else (num(m, "no_bid_dollars") or (1 - ya)))
         stop = max(0.01, cost - SNIPE_STOP)
+        limit = math.floor(min(0.95, cost + SNIPE_CHASE_MAX, fair - 0.05) * 100 + 1e-9) / 100   # don't chase; whole cents
+        qage = time.time() - self.watch.snap[1]                  # how old the Kalshi quote behind this alert is
+        cur = self.watch.snap[0]                                 # last-moment re-check against the newest quote
+        if cur and cur.get("ticker") == tk:
+            cur_ask = num(cur, "yes_ask_dollars") if name == "UP" else num(cur, "no_ask_dollars")
+            if cur_ask > limit:
+                print(f"[{stamp()}] SNIPE {name} {tk} dropped: ask is already {cur_ask * 100:.0f}c, above the {limit * 100:.0f}c max")
+                return
         self.snipe_last[tk] = now_t
         self.snipe_n[tk] = self.snipe_n.get(tk, 0) + 1
         self.snipe_pos[tk] = {"name": name, "cost": cost, "fair": fair, "t": now_t, "strength": score,
-                              "peak": exit_bid, "below_since": None, "told_end": False, "told_flip": False,
+                              "peak": exit_bid, "limit": limit, "below_since": None, "told_end": False, "told_flip": False,
                               "fake_since": None, "told_fake": False}
         spot_move = spot - spot0
         kmove_txt = f"UP price {(ya0 + yb0) / 2:.0%} -> {(ya + yb) / 2:.0%} in {now_t - t0:.0f}s"
         print(f"[{stamp()}] SNIPE {name} {tk} strength={score} cost={cost:.2f} fair={fair:.2f} edge={edge:+.2f}")
-        notify(f"{dot_of(name)} {LABEL} SNIPE: BUY {name} @ {cost * 100:.0f}c | strength {score}/100 {label}",
+        notify(f"{dot_of(name)} {LABEL} SNIPE: BUY {name} @ {cost * 100:.0f}c, MAX {limit * 100:.0f}c | strength {score}/100 {label}",
                f"Unexpected move: {kmove_txt}, but BTC only moved ${spot_move:+,.0f}, which explains about "
                f"{(pm - pm0) * 100:+.0f} points. {abs(unexplained) * 100:.0f} points are unexplained.\n"
                f"{name} looks underpriced: BTC model {fair:.0%} vs ask {cost * 100:.0f}c (edge {edge:+.2f} after fees).\n"
                f"Strength {strength_bar(score)} {score}/100 ({label}). This is a score of how big the mispricing looks, "
                f"NOT a win chance.\n"
+               f"BUY LIMIT: up to {limit * 100:.0f}c. This alert's price was {cost * 100:.0f}c (quote {qage:.1f}s old, "
+               f"sent {stamp()}). If the ask is already above {limit * 100:.0f}c when you open Kalshi, SKIP it, "
+               f"the move is mostly over.\n"
                f"Exit plan: stop at {stop * 100:.0f}c, or sooner if you get a SNIPE REVERSED alert.\n"
                f"{mins(secs)} left | spot ${spot:,.2f} vs strike ${strike:,.2f} ({spot - strike:+,.0f})\n"
                f"Snipe record: {self.ledger.snipe_record()}\n"
                f"Alert only, no order placed. If the move was real news, the market was right and you lose.")
+        # The group alert is already queued (sending never blocks), so now place your own order: the group is not
+        # held up waiting for Kalshi, and your order still goes out within milliseconds. '' when auto-trading is off.
+        auto_text = self.auto_buy(tk, name, cost, limit)
+        if auto_text:
+            notify_owner(f"{dot_of(name)} {LABEL} AUTO BUY {name}", auto_text)
+
+    # ---------- optional auto-trading of snipes (only with --demo or --live, and AUTO_SNIPE not 0) ----------
+    def auto_on(self):
+        return AUTO_SNIPE and self.send and bool(self.api.key)
+
+    def auto_buy(self, tk, name, cost, limit):
+        """Buy the snipe on your own Kalshi account at or below `limit`. Returns the text for your own alert
+        ('' when auto-trading is off). Never raises."""
+        pos = self.snipe_pos.get(tk)
+        if not self.auto_on() or pos is None:
+            return ""
+        if (self.bal is not None and self.start_bal is not None
+                and self.bal <= self.start_bal - AUTO_SNIPE_MAX_LOSS_USD):
+            return (f"AUTO BUY skipped: you are down ${self.start_bal - self.bal:.2f} today and the auto-snipe "
+                    f"loss cap is ${AUTO_SNIPE_MAX_LOSS_USD:.2f}.")
+        count = int(AUTO_SNIPE_STAKE_USD // limit + 1e-9)
+        if count < 1:
+            return (f"AUTO BUY skipped: a ${AUTO_SNIPE_STAKE_USD:.2f} stake can't buy one contract at the "
+                    f"{limit * 100:.0f}c limit.")
+        # UP = buy YES (bid at the limit). DOWN = buy NO, which this API does as selling YES at 1 - limit.
+        side, price = ("bid", limit) if name == "UP" else ("ask", round(1 - limit, 2))
+        try:
+            res = self.api.place(tk, side, price, count)
+            filled = float(res.get("fill_count") or 0)
+        except Exception as e:
+            print(f"[{stamp()}] AUTO BUY error: {e}")
+            return f"AUTO BUY FAILED for {name} x{count}: {str(e)[:200]}. Nothing bought."
+        try:
+            log_line(CALIB_LOG, {"t": datetime.now(timezone.utc).isoformat(), "market": tk, "auto_buy": name,
+                                 "count": count, "limit": limit, "response": res})
+        except Exception:
+            pass
+        if filled <= 0:
+            return (f"AUTO BUY {name}: no fill. The ask had already moved above {limit * 100:.0f}c. "
+                    f"Nothing bought, nothing to sell.")
+        pos["auto"] = {"open": filled, "side": name, "entry": cost}
+        return (f"AUTO BUY {name} x{filled:g} at up to {limit * 100:.0f}c (alert price {cost * 100:.0f}c). "
+                f"I will sell automatically on PAID, STOP, REVERSED or WRONG SIDE. Anything else holds to settlement.")
+
+    def auto_sell(self, tk, pos, m, why):
+        """Sell what auto_buy bought. Tries a few times, then tells you to finish by hand. Never raises."""
+        ap = pos.get("auto") if pos else None
+        if not ap or ap["open"] < 1 or not self.auto_on():
+            return
+        name = ap["side"]
+        for attempt in range(AUTO_EXIT_TRIES):
+            n = int(ap["open"] + 1e-9)
+            if n < 1:
+                break
+            q = m if attempt == 0 else (self.watch.snap[0] or m)
+            ya, yb = num(q, "yes_ask_dollars"), num(q, "yes_bid_dollars")
+            # UP: sell YES a little under the bid. DOWN: buy YES back a little over the ask (closes the NO position).
+            side, price = (("ask", max(0.01, round(yb - AUTO_EXIT_SLIP, 2))) if name == "UP"
+                           else ("bid", min(0.99, round(ya + AUTO_EXIT_SLIP, 2))))
+            try:
+                res = self.api.place(tk, side, price, n)
+                got = float(res.get("fill_count") or 0)
+            except Exception as e:
+                print(f"[{stamp()}] AUTO SELL error: {e}")
+                notify_owner(f"{dot_of(name)} {LABEL} AUTO SELL ERROR",
+                             f"{why}: could not sell {name} x{n}: {str(e)[:200]}. SELL IT BY HAND NOW.")
+                return
+            try:
+                log_line(CALIB_LOG, {"t": datetime.now(timezone.utc).isoformat(), "market": tk, "auto_sell": name,
+                                     "why": why, "count": n, "price": price, "response": res})
+            except Exception:
+                pass
+            ap["open"] -= got
+            if ap["open"] < 1:
+                break
+        if ap["open"] < 1:
+            notify_owner(f"{dot_of(name)} {LABEL} AUTO SELL {name}", f"{why}: sold. Position closed.")
+        else:
+            notify_owner(f"{dot_of(name)} {LABEL} AUTO SELL INCOMPLETE",
+                         f"{why}: still holding {name} x{ap['open']:g} after {AUTO_EXIT_TRIES} tries. "
+                         f"SELL THE REST BY HAND NOW.")
 
     def snipe_manage(self, m, spot, sigma, now_t):
         """Follow an open snipe: PAID, STOP, REVERSED (the held side turned against you), TIME CHECK near the end."""
@@ -1367,22 +1638,32 @@ class Bot:
         stop = max(0.01, cost - SNIPE_STOP)
         rec = self.ledger
         if exit_bid >= target:
-            txt = rec.record_snipe(tk, True, "paid", pos["strength"])
+            self.auto_sell(tk, pos, m, "PAID")
+            txt = rec.record_snipe(tk, True, "paid", pos["strength"],
+                                   *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid))
             notify(f"\U0001F4B0 {dot_of(name)} {LABEL} SNIPE PAID: SELL {name} now",
-                   f"Exit ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
+                   f"Exit ~{exit_bid * 100:.0f}c vs alert price {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
+                   f"If you bought at the {pos.get('limit', cost) * 100:.0f}c limit instead: "
+                   f"{(exit_bid - pos.get('limit', cost)) * 100:+.0f}c.\n"
                    f"The market moved back toward the BTC model. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
             self.snipe_pos.pop(tk, None)
             return
         if pnl <= -SNIPE_STOP:
-            txt = rec.record_snipe(tk, False, "stop", pos["strength"])
+            self.auto_sell(tk, pos, m, "STOP")
+            txt = rec.record_snipe(tk, False, "stop", pos["strength"],
+                                   *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid))
             notify(f"\U0001F6D1 {dot_of(name)} {LABEL} SNIPE STOP: SELL {name}",
                    f"Exit ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
                    f"The mispricing was wrong. Cut it. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
             self.snipe_pos.pop(tk, None)
             return
+        # In the last SNIPE_LATE_SECS there is little time to recover, so the buffer shrinks: no HOLD alerts, quicker exit.
+        late = secs <= SNIPE_LATE_SECS
+        flip_fair = SNIPE_LATE_FLIP_FAIR if late else SNIPE_FLIP_FAIR
+        flip_confirm = SNIPE_LATE_FLIP_CONFIRM if late else SNIPE_FLIP_CONFIRM
         # Other side pulls ahead but only a little (your side between SNIPE_FLIP_FAIR and SNIPE_FAKE_FAIR):
-        # usually a fake-out, so tell them to HOLD instead of sell.
-        if fair_now is not None and SNIPE_FLIP_FAIR <= fair_now < SNIPE_FAKE_FAIR:
+        # usually a fake-out early in the window, so tell them to HOLD instead of sell.
+        if (not late) and fair_now is not None and SNIPE_FLIP_FAIR <= fair_now < SNIPE_FAKE_FAIR:
             pos["fake_since"] = pos.get("fake_since") or now_t
             if now_t - pos["fake_since"] >= SNIPE_FAKE_CONFIRM and not pos.get("told_fake"):
                 pos["told_fake"] = True
@@ -1392,7 +1673,8 @@ class Bot:
                        f"HOLD {name}, don't sell on this.\n"
                        f"Now ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c). "
                        f"You'll get a SNIPE REVERSED alert only if it's real (your side under {SNIPE_FLIP_FAIR:.0%} for "
-                       f"{SNIPE_FLIP_CONFIRM:.0f}s), or the stop at {stop * 100:.0f}c hits.\n"
+                       f"{SNIPE_FLIP_CONFIRM:.0f}s), or the stop at {stop * 100:.0f}c hits. "
+                       f"Inside the last {SNIPE_LATE_SECS // 60} min the bot stops saying hold and exits sooner.\n"
                        f"{mins(secs)} left | spot ${spot:,.2f} vs strike ${float(m['floor_strike']):,.2f}. Alert only.")
                 print(f"[{stamp()}] SNIPE FAKE {other} (HOLD {name}) {tk} fair_now={fair_now:.2f}")
         else:
@@ -1400,10 +1682,11 @@ class Bot:
             if fair_now is not None and fair_now >= SNIPE_FAKE_FAIR + SNIPE_FAKE_RESET:
                 pos["told_fake"] = False
         # held side turned against you for real: the model gives it under SNIPE_FLIP_FAIR (confirmed for SNIPE_FLIP_CONFIRM s)
-        if fair_now is not None and fair_now < SNIPE_FLIP_FAIR:
+        if fair_now is not None and fair_now < flip_fair:
             pos["below_since"] = pos["below_since"] or now_t
-            if now_t - pos["below_since"] >= SNIPE_FLIP_CONFIRM and not pos["told_flip"]:
+            if now_t - pos["below_since"] >= flip_confirm and not pos["told_flip"]:
                 pos["told_flip"] = True
+                self.auto_sell(tk, pos, m, "REVERSED")
                 notify(f"\U0001F501 {dot_of(name)}\u27A1\uFE0F{dot_of(other)} {LABEL} SNIPE REVERSED: EXIT {name}",
                        f"The BTC model now gives {name} only {fair_now:.0%} (it was {fair0:.0%} when the snipe fired). "
                        f"The round is turning {other}. Exit ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c "
@@ -1414,12 +1697,14 @@ class Bot:
             pos["below_since"] = None
         if secs <= SNIPE_TIME_CHECK and not pos["told_end"]:
             pos["told_end"] = True
-            if fair_now is not None and fair_now < SNIPE_FLIP_FAIR:
+            if fair_now is not None and fair_now < flip_fair:
+                self.auto_sell(tk, pos, m, "WRONG SIDE")
                 msg = (f"WRONG SIDE: the model gives {name} only {fair_now:.0%} now. Sell at ~{exit_bid * 100:.0f}c "
                        f"unless you accept a likely loss at settlement.")
             elif fair_now is not None and fair_now < SNIPE_FAKE_FAIR:
                 msg = (f"Close call: the model gives {name} {fair_now:.0%}, so {other} is only slightly ahead. "
-                       f"That's within noise, so HOLD is reasonable. Or sell at ~{exit_bid * 100:.0f}c to lock it in.")
+                       f"With this little time left it is hard to recover, so sell at ~{exit_bid * 100:.0f}c to lock it in "
+                       f"unless you accept a coin-flip finish.")
             else:
                 msg = (f"Still on the right side: the model gives {name} {fair_now:.0%}. " if fair_now is not None else "")
                 msg += f"Sell now at ~{exit_bid * 100:.0f}c, or hold to settlement (pays 100c if {name} wins, 0 if not)."
@@ -1571,6 +1856,7 @@ class Bot:
     def run(self):
         if not self.startup():
             return
+        tg_warm()                      # open the Telegram connections now, not on the first alert
         self.feeds.start()
         self.watch.start()
         while True:
