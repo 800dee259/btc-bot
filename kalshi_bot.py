@@ -139,6 +139,7 @@ SNIPE_MAX_SPREAD = 0.04  # bid/ask gap must be tight so you can actually get out
 SNIPE_COOLDOWN = 60      # seconds between snipes in one window
 SNIPE_MAX_PER_WINDOW = 2
 SNIPE_STOP = 0.08        # PAID/EXIT alert if the exit price falls this far under entry
+SNIPE_STOP_CONFIRM = 2.0 # ...and stays that low this many seconds (a one-tick dip doesn't count). A drop of 2x the stop is immediate.
 SNIPE_CHASE_MAX = 0.03   # buy limit = alert price + this; if the ask is already above it, skip the snipe
 # ---- "sweet spot" filter: no call while the price is running ----
 ALERT_RUN_SECS = 6.0     # look at how far this side's ask moved over the last this-many seconds...
@@ -591,6 +592,9 @@ class Ledger:
         self.open_n, self.open_hit = 0, 0
         self.calls, self.call_seq, self.scalp_seq = {}, [], []
         self.snipe_seq = []
+        self.round_snipes = {}                   # ticker -> snipes already finished this round (hit target / stopped), for the round recap
+        self.snipe_paid = 0                      # snipes that reached their target (PAID)
+        self.stop_n, self.stop_later_hit = 0, 0  # snipes stopped out / how many of those still reached the target afterwards
         self.call_pa, self.call_pm = [], []      # profit per contract on main calls: at the call price / at the max price
         self.snipe_pa, self.snipe_pl = [], []    # same for snipes: at the alert price / at the max price
         self.pnl, self.bm, self.bk, self.nb = [], 0.0, 0.0, 0
@@ -606,6 +610,11 @@ class Ledger:
                         self.scalp_seq.append(int(r["scalp_hit"]))
                     if r.get("snipe_hit") is not None:
                         self.snipe_seq.append(int(r["snipe_hit"]))
+                        if r.get("how") == "paid":
+                            self.snipe_paid += 1
+                    if r.get("snipe_stop_later_hit") is not None:
+                        self.stop_n += 1
+                        self.stop_later_hit += int(r["snipe_stop_later_hit"])
                     if r.get("snipe_pnl_alert") is not None and r.get("snipe_pnl_limit") is not None:
                         self.snipe_pa.append(r["snipe_pnl_alert"])
                         self.snipe_pl.append(r["snipe_pnl_limit"])
@@ -651,6 +660,10 @@ class Ledger:
         pnl_alert / pnl_limit = profit per contract if bought at the alert price / at the max price."""
         with self.lock:
             self.snipe_seq.append(1 if hit else 0)
+            if how == "paid":
+                self.snipe_paid += 1
+            if how in ("paid", "stop"):
+                self.round_snipes.setdefault(tk, []).append(bool(hit))
             if pnl_alert is not None and pnl_limit is not None:
                 self.snipe_pa.append(pnl_alert)
                 self.snipe_pl.append(pnl_limit)
@@ -665,6 +678,9 @@ class Ledger:
     def snipe_record(self):
         n = len(self.snipe_seq)
         base = streak_text(self.snipe_seq)
+        if n:
+            reached = self.snipe_paid + self.stop_later_hit
+            base += f" | reached its target: {reached}/{n} ({reached / n:.0%})"
         if self.snipe_pa:
             base += (f" | avg per contract {sum(self.snipe_pa) / len(self.snipe_pa) * 100:+.1f}c at alert price, "
                      f"{sum(self.snipe_pl) / len(self.snipe_pl) * 100:+.1f}c at max price (n={len(self.snipe_pa)})")
@@ -701,14 +717,14 @@ class Ledger:
             return False, "model does not beat the market's own price (Brier)"
         return True, f"avg {mean * 100:+.1f}c/contract over {n} trades"
 
-    def finish(self, tk, open_scalp=None, open_snipe=None):
+    def finish(self, tk, open_scalp=None, open_snipe=None, shadow=None):
         snap, trade, opn = self.snaps.pop(tk, None), self.trades.pop(tk, None), self.opens.pop(tk, None)
         call = self.calls.pop(tk, None)
-        if snap or trade or opn or call or open_scalp or open_snipe:
-            threading.Thread(target=self._settle, args=(tk, snap, trade, opn, call, open_scalp, open_snipe),
+        if snap or trade or opn or call or open_scalp or open_snipe or shadow or tk in self.round_snipes:
+            threading.Thread(target=self._settle, args=(tk, snap, trade, opn, call, open_scalp, open_snipe, shadow),
                              daemon=True).start()
 
-    def _settle(self, tk, snap, trade, opn=None, call=None, open_scalp=None, open_snipe=None):
+    def _settle(self, tk, snap, trade, opn=None, call=None, open_scalp=None, open_snipe=None, shadow=None):
         result = None
         for _ in range(20):
             time.sleep(15)
@@ -768,12 +784,28 @@ class Ledger:
             stxt = self.record_scalp(tk, shit, "settlement")
             lines.append(f"{mark(shit)} Scalp held to settlement: {open_scalp['name']} "
                          f"{'WON' if shit else 'LOST'}\nScalps: {stxt}")
-        if open_snipe:
+        if open_snipe and not open_snipe.get("graded"):      # already graded at the time check? then the round's end doesn't matter
             nhit = (open_snipe["name"] == "UP") == (y == 1.0)
             sp_a, sp_l = snipe_pnls(open_snipe["cost"], open_snipe.get("limit", open_snipe["cost"]), won=nhit)
             ntxt = self.record_snipe(tk, nhit, "settlement", open_snipe.get("strength"), sp_a, sp_l)
             lines.append(f"{mark(nhit)} Snipe held to settlement: {dot_of(open_snipe['name'])} {open_snipe['name']} "
                          f"{'WON' if nhit else 'LOST'} (ended {result.upper()})\nSnipes: {ntxt}")
+        with self.lock:
+            earlier = self.round_snipes.pop(tk, [])
+        if earlier:                      # snipes that already finished during the round: show them next to the main call result
+            parts = ", ".join("hit its target (WIN)" if h else "was stopped out (loss)" for h in earlier)
+            lines.append(f"Snipes this round: {parts}. Snipes are graded on reaching their target, "
+                         f"separately from where the round ends.")
+        if shadow:                       # a snipe that was stopped out earlier this round: did it reach its target anyway?
+            later = bool(shadow["hit"])
+            rec["snipe_stop_later_hit"] = int(later)
+            with self.lock:
+                self.stop_n += 1
+                self.stop_later_hit += int(later)
+            if later:
+                lines.append(f"\u2139\uFE0F The {shadow['name']} snipe that was stopped out did reach its target afterwards "
+                             f"(~{shadow.get('hit_bid', shadow['target']) * 100:.0f}c). It stays a loss in the record because the "
+                             f"stop sold it before that, but it counts under \"reached its target\".")
         log_line(CALIB_LOG, rec)
         if lines:
             report = "\n".join(lines)
@@ -941,6 +973,7 @@ class Bot:
         self.scalp_lean = {}                       # ticker -> (side, flip count) for scalp messages
         self.snipe_hist = deque(maxlen=400)        # (time, ticker, spot, yes_ask, yes_bid, no_ask) about every 0.25s
         self.snipe_pos, self.snipe_pending = {}, {}  # open snipes / mispricings waiting to be confirmed
+        self.snipe_shadow = {}                       # snipes that were stopped out: still watched, to see if they reached the target later
         self.snipe_last, self.snipe_n = {}, {}
         self.last_log, self.last_hb = 0.0, time.time()
         self.bal, self.bal_t = None, 0.0
@@ -1015,7 +1048,8 @@ class Bot:
         m, m_t = self.watch.snap
         if self.market is not None and (m is None or m["ticker"] != self.market["ticker"]):
             old = self.market["ticker"]
-            self.ledger.finish(old, self.scalp_pos.pop(old, None), self.snipe_pos.pop(old, None))
+            self.ledger.finish(old, self.scalp_pos.pop(old, None), self.snipe_pos.pop(old, None),
+                               self.snipe_shadow.pop(old, None))
             self.snipe_pending = {k: v for k, v in self.snipe_pending.items() if k[0] != old}
             if old not in self.called:
                 side_note(f"\u23F8\uFE0F Kalshi {LABEL}: SAT OUT last round",
@@ -1621,6 +1655,13 @@ class Bot:
         tk = m["ticker"]
         pos = self.snipe_pos.get(tk)
         if not pos:
+            sh = self.snipe_shadow.get(tk)       # a stopped-out snipe: did the price still reach its target before the round ended?
+            if sh and not sh["hit"]:
+                sya, syb = num(m, "yes_ask_dollars"), num(m, "yes_bid_dollars")
+                if 0 < syb <= sya < 1:
+                    seb = syb if sh["name"] == "UP" else (num(m, "no_bid_dollars") or (1 - sya))
+                    if seb >= sh["target"]:
+                        sh["hit"], sh["hit_bid"] = True, seb
             return
         ya, yb, na = num(m, "yes_ask_dollars"), num(m, "yes_bid_dollars"), num(m, "no_ask_dollars")
         if not (0 < yb <= ya < 1):
@@ -1639,8 +1680,9 @@ class Bot:
         rec = self.ledger
         if exit_bid >= target:
             self.auto_sell(tk, pos, m, "PAID")
-            txt = rec.record_snipe(tk, True, "paid", pos["strength"],
-                                   *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid))
+            txt = (rec.snipe_record() if pos.get("graded") else
+                   rec.record_snipe(tk, True, "paid", pos["strength"],
+                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid)))
             notify(f"\U0001F4B0 {dot_of(name)} {LABEL} SNIPE PAID: SELL {name} now",
                    f"Exit ~{exit_bid * 100:.0f}c vs alert price {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
                    f"If you bought at the {pos.get('limit', cost) * 100:.0f}c limit instead: "
@@ -1649,9 +1691,15 @@ class Bot:
             self.snipe_pos.pop(tk, None)
             return
         if pnl <= -SNIPE_STOP:
+            pos["stop_since"] = pos.get("stop_since") or now_t
+        else:
+            pos["stop_since"] = None
+        if pnl <= -SNIPE_STOP and (pnl <= -2 * SNIPE_STOP or now_t - pos["stop_since"] >= SNIPE_STOP_CONFIRM):
             self.auto_sell(tk, pos, m, "STOP")
-            txt = rec.record_snipe(tk, False, "stop", pos["strength"],
-                                   *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid))
+            self.snipe_shadow[tk] = {"name": name, "cost": cost, "target": target, "hit": False}   # keep watching: does it still reach the target?
+            txt = (rec.snipe_record() if pos.get("graded") else
+                   rec.record_snipe(tk, False, "stop", pos["strength"],
+                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid)))
             notify(f"\U0001F6D1 {dot_of(name)} {LABEL} SNIPE STOP: SELL {name}",
                    f"Exit ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
                    f"The mispricing was wrong. Cut it. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
@@ -1697,6 +1745,15 @@ class Bot:
             pos["below_since"] = None
         if secs <= SNIPE_TIME_CHECK and not pos["told_end"]:
             pos["told_end"] = True
+            graded_note = ""
+            if not pos.get("graded"):
+                # A snipe that has neither hit its target nor been stopped is graded HERE, as if closed at the current
+                # exit price (by profit). Where the round later ends does not change the snipe record.
+                pos["graded"] = True
+                g_txt = rec.record_snipe(tk, pnl > 0, "timecheck", pos["strength"],
+                                         *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid))
+                graded_note = (f"\nSnipe record: closed at ~{exit_bid * 100:.0f}c ({pnl * 100:+.0f}c vs entry) = "
+                               f"{'WIN' if pnl > 0 else 'LOSS'}. Where the round ends doesn't change it.\nSnipes: {g_txt}")
             if fair_now is not None and fair_now < flip_fair:
                 self.auto_sell(tk, pos, m, "WRONG SIDE")
                 msg = (f"WRONG SIDE: the model gives {name} only {fair_now:.0%} now. Sell at ~{exit_bid * 100:.0f}c "
@@ -1708,7 +1765,7 @@ class Bot:
             else:
                 msg = (f"Still on the right side: the model gives {name} {fair_now:.0%}. " if fair_now is not None else "")
                 msg += f"Sell now at ~{exit_bid * 100:.0f}c, or hold to settlement (pays 100c if {name} wins, 0 if not)."
-            notify(f"\u23F1\uFE0F {dot_of(name)} {LABEL} SNIPE TIME CHECK: {name}", f"{mins(secs)} left. {msg}")
+            notify(f"\u23F1\uFE0F {dot_of(name)} {LABEL} SNIPE TIME CHECK: {name}", f"{mins(secs)} left. {msg}{graded_note}")
 
     def manage_position(self, m, now_t):
         """Track the open scalp (from the first ENTER alert) and say when to take profit, hold, cut or rotate."""
