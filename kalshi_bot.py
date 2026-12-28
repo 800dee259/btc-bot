@@ -141,6 +141,8 @@ SNIPE_MAX_SPREAD = 0.04  # bid/ask gap must be tight so you can actually get out
 SNIPE_COOLDOWN = 60      # seconds between snipes in one window
 SNIPE_MAX_PER_WINDOW = 2
 SNIPE_STOP = 0.08        # PAID/EXIT alert if the exit price falls this far under entry
+SNIPE_STOP_FAIR = 0.50   # the price-drop stop only fires if the BTC model ALSO no longer backs the side (fair under this)
+SNIPE_HARD_STOP = 0.20   # ...unless the exit price has fallen this far under the entry sell price: then stop regardless
 SNIPE_STOP_CONFIRM = 2.0 # ...and stays that low this many seconds (a one-tick dip doesn't count). A drop of 2x the stop is immediate.
 SNIPE_CHASE_MAX = 0.03   # buy limit = alert price + this; if the ask is already above it, skip the snipe
 # ---- "sweet spot" filter: no call while the price is running ----
@@ -1549,7 +1551,7 @@ class Bot:
         score = snipe_strength(edge, unexplained, ya - yb, secs)
         label = strength_label(score)
         exit_bid = (yb if name == "UP" else (num(m, "no_bid_dollars") or (1 - ya)))
-        stop = max(0.01, cost - SNIPE_STOP)
+        stop = max(0.01, exit_bid - SNIPE_STOP)                  # measured from the price you could SELL at, so the spread isn't a loss
         limit = math.floor(min(0.95, cost + SNIPE_CHASE_MAX, fair - 0.05) * 100 + 1e-9) / 100   # don't chase; whole cents
         qage = time.time() - self.watch.snap[1]                  # how old the Kalshi quote behind this alert is
         cur = self.watch.snap[0]                                 # last-moment re-check against the newest quote
@@ -1561,7 +1563,7 @@ class Bot:
         self.snipe_last[tk] = now_t
         self.snipe_n[tk] = self.snipe_n.get(tk, 0) + 1
         self.snipe_pos[tk] = {"name": name, "cost": cost, "fair": fair, "t": now_t, "strength": score,
-                              "peak": exit_bid, "limit": limit, "below_since": None, "told_end": False, "told_flip": False,
+                              "peak": exit_bid, "bid0": exit_bid, "limit": limit, "below_since": None, "told_end": False, "told_flip": False,
                               "fake_since": None, "told_fake": False}
         spot_move = spot - spot0
         kmove_txt = f"UP price {(ya0 + yb0) / 2:.0%} -> {(ya + yb) / 2:.0%} in {now_t - t0:.0f}s"
@@ -1575,7 +1577,7 @@ class Bot:
                f"BUY LIMIT: up to {limit * 100:.0f}c. This alert's price was {cost * 100:.0f}c (quote {qage:.1f}s old, "
                f"spotted {now_t - first:.1f}s before sending, sent {stamp()}). If the ask is already above "
                f"{limit * 100:.0f}c when you open Kalshi, SKIP it, the move is mostly over.\n"
-               f"Exit plan: stop at {stop * 100:.0f}c, or sooner if you get a SNIPE REVERSED alert.\n"
+               f"Exit plan: stop only if it falls under {stop * 100:.0f}c AND the BTC model turns against it (a small dip alone is not a stop), or sooner if you get a SNIPE REVERSED alert.\n"
                f"{mins(secs)} left | spot ${spot:,.2f} vs strike ${strike:,.2f} ({spot - strike:+,.0f})\n"
                f"Snipe record: {self.ledger.snipe_record()}\n"
                f"Alert only, no order placed. If the move was real news, the market was right and you lose.")
@@ -1687,7 +1689,9 @@ class Bot:
         pm = prob_up(spot, float(m["floor_strike"]), list(self.hist), now_t, close_t, sigma)
         fair_now = None if pm is None else (pm if name == "UP" else 1 - pm)
         target = min(0.95, cost + SNIPE_CAPTURE * (fair0 - cost)) if fair0 > cost else cost + 0.05
-        stop = max(0.01, cost - SNIPE_STOP)
+        bid0 = pos.get("bid0", cost)
+        drop = bid0 - exit_bid                                   # fall from the entry SELL price (spread doesn't count)
+        stop = max(0.01, bid0 - SNIPE_STOP)
         rec = self.ledger
         if exit_bid >= target:
             self.auto_sell(tk, pos, m, "PAID")
@@ -1706,11 +1710,14 @@ class Bot:
                    f"The market moved back toward the BTC model. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
             self.snipe_pos.pop(tk, None)
             return
-        if pnl <= -SNIPE_STOP:
+        # A dip alone is not a stop: it needs the BTC model to stop backing the side too (or a really big fall).
+        model_agrees = fair_now is None or fair_now >= SNIPE_STOP_FAIR
+        hit = drop >= SNIPE_HARD_STOP or (drop >= SNIPE_STOP and not model_agrees)
+        if hit:
             pos["stop_since"] = pos.get("stop_since") or now_t
         else:
             pos["stop_since"] = None
-        if pnl <= -SNIPE_STOP and (pnl <= -2 * SNIPE_STOP or now_t - pos["stop_since"] >= SNIPE_STOP_CONFIRM):
+        if hit and (drop >= SNIPE_HARD_STOP or now_t - pos["stop_since"] >= SNIPE_STOP_CONFIRM):
             self.auto_sell(tk, pos, m, "STOP")
             self.snipe_shadow[tk] = {"name": name, "cost": cost, "target": target, "hit": False}   # keep watching: does it still reach the target?
             txt = (rec.snipe_record() if pos.get("graded") else
@@ -1718,7 +1725,7 @@ class Bot:
                                     *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid)))
             notify(f"\U0001F6D1 {dot_of(name)} {LABEL} SNIPE STOP: SELL {name}",
                    f"Exit ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
-                   f"The mispricing was wrong. Cut it. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
+                   f"The price fell {drop * 100:.0f}c and the BTC model no longer backs {name}. Cut it. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
             self.snipe_pos.pop(tk, None)
             return
         # In the last SNIPE_LATE_SECS there is little time to recover, so the buffer shrinks: no HOLD alerts, quicker exit.
@@ -1737,7 +1744,7 @@ class Bot:
                        f"HOLD {name}, don't sell on this.\n"
                        f"Now ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c). "
                        f"You'll get a SNIPE REVERSED alert only if it's real (your side under {SNIPE_FLIP_FAIR:.0%} for "
-                       f"{SNIPE_FLIP_CONFIRM:.0f}s), or the stop at {stop * 100:.0f}c hits. "
+                       f"{SNIPE_FLIP_CONFIRM:.0f}s), or the stop hits (under {stop * 100:.0f}c with the model against it). "
                        f"Inside the last {SNIPE_LATE_SECS // 60} min the bot stops saying hold and exits sooner.\n"
                        f"{mins(secs)} left | spot ${spot:,.2f} vs strike ${float(m['floor_strike']):,.2f}. Alert only.")
                 print(f"[{stamp()}] SNIPE FAKE {other} (HOLD {name}) {tk} fair_now={fair_now:.2f}")
