@@ -133,7 +133,9 @@ SNIPE_LOOKBACK = 20      # compare the Kalshi price now with ~20 seconds ago
 SNIPE_MOVE_MIN = 0.05    # the Kalshi price must have moved 5+ points MORE than the BTC model says it should
 SNIPE_MIN_EDGE = 0.10    # the cheap side must be underpriced by 10+ points after fees (raw BTC model)
 SNIPE_MAX_EDGE = 0.35    # a bigger "edge" is almost always bad data: no snipe
-SNIPE_CONFIRM_SECS = float(os.environ.get("SNIPE_CONFIRM_SECS", "2.0"))  # mispricing must persist this long before the alert goes out (was 3.0; lower = faster alerts but more false snipes)
+SNIPE_CONFIRM_SECS = float(os.environ.get("SNIPE_CONFIRM_SECS", "1.0"))  # mispricing must persist this long before the alert goes out (was 3.0, then 2.0; lower = faster alerts but more false snipes)
+SNIPE_WAIT_STILL = os.environ.get("SNIPE_WAIT_STILL", "0") == "1"   # 1 = a snipe also waits for the price to stop running (slower; the MAX price already guards against chasing)
+FAST_PAY_SECS = 10       # a snipe that reaches its target this soon after its alert is too fast for most people to catch by hand
 SNIPE_MIN_PRICE, SNIPE_MAX_PRICE = 0.10, 0.90
 SNIPE_MAX_SPREAD = 0.04  # bid/ask gap must be tight so you can actually get out
 SNIPE_COOLDOWN = 60      # seconds between snipes in one window
@@ -594,6 +596,7 @@ class Ledger:
         self.snipe_seq = []
         self.round_snipes = {}                   # ticker -> snipes already finished this round (hit target / stopped), for the round recap
         self.snipe_paid = 0                      # snipes that reached their target (PAID)
+        self.snipe_fast = 0                      # ...of which reached it within FAST_PAY_SECS of the alert (too fast to catch by hand)
         self.stop_n, self.stop_later_hit = 0, 0  # snipes stopped out / how many of those still reached the target afterwards
         self.call_pa, self.call_pm = [], []      # profit per contract on main calls: at the call price / at the max price
         self.snipe_pa, self.snipe_pl = [], []    # same for snipes: at the alert price / at the max price
@@ -612,6 +615,8 @@ class Ledger:
                         self.snipe_seq.append(int(r["snipe_hit"]))
                         if r.get("how") == "paid":
                             self.snipe_paid += 1
+                            if r.get("secs_to_pay") is not None and r["secs_to_pay"] < FAST_PAY_SECS:
+                                self.snipe_fast += 1
                     if r.get("snipe_stop_later_hit") is not None:
                         self.stop_n += 1
                         self.stop_later_hit += int(r["snipe_stop_later_hit"])
@@ -655,13 +660,15 @@ class Ledger:
                              "scalp_hit": 1 if hit else 0, "how": how})
         return txt
 
-    def record_snipe(self, tk, hit, how, strength=None, pnl_alert=None, pnl_limit=None):
+    def record_snipe(self, tk, hit, how, strength=None, pnl_alert=None, pnl_limit=None, secs_to_pay=None):
         """Log a finished snipe (graded by profit at exit, or by settlement). Returns record text.
         pnl_alert / pnl_limit = profit per contract if bought at the alert price / at the max price."""
         with self.lock:
             self.snipe_seq.append(1 if hit else 0)
             if how == "paid":
                 self.snipe_paid += 1
+                if secs_to_pay is not None and secs_to_pay < FAST_PAY_SECS:
+                    self.snipe_fast += 1
             if how in ("paid", "stop"):
                 self.round_snipes.setdefault(tk, []).append(bool(hit))
             if pnl_alert is not None and pnl_limit is not None:
@@ -670,6 +677,8 @@ class Ledger:
             txt = self.snipe_record()
         rec = {"t": datetime.now(timezone.utc).isoformat(), "market": tk,
                "snipe_hit": 1 if hit else 0, "how": how, "strength": strength}
+        if secs_to_pay is not None:
+            rec["secs_to_pay"] = round(secs_to_pay, 1)
         if pnl_alert is not None and pnl_limit is not None:
             rec["snipe_pnl_alert"], rec["snipe_pnl_limit"] = round(pnl_alert, 4), round(pnl_limit, 4)
         log_line(CALIB_LOG, rec)
@@ -681,6 +690,8 @@ class Ledger:
         if n:
             reached = self.snipe_paid + self.stop_later_hit
             base += f" | reached its target: {reached}/{n} ({reached / n:.0%})"
+        if self.snipe_paid:
+            base += f" | paid within {FAST_PAY_SECS}s of the alert: {self.snipe_fast}/{self.snipe_paid}"
         if self.snipe_pa:
             base += (f" | avg per contract {sum(self.snipe_pa) / len(self.snipe_pa) * 100:+.1f}c at alert price, "
                      f"{sum(self.snipe_pl) / len(self.snipe_pl) * 100:+.1f}c at max price (n={len(self.snipe_pa)})")
@@ -1528,7 +1539,7 @@ class Bot:
         first = self.snipe_pending.setdefault((tk, name), now_t)
         if now_t - first < SNIPE_CONFIRM_SECS:
             return
-        running, move = self.price_running(tk, name, now_t)
+        running, move = self.price_running(tk, name, now_t) if SNIPE_WAIT_STILL else (False, 0.0)
         if running:                      # the price is moving fast right now: wait for it to settle, or drop this snipe
             if now_t - first > SNIPE_CONFIRM_SECS + ALERT_RUN_WAIT:
                 self.snipe_pending.pop((tk, name), None)
@@ -1562,8 +1573,8 @@ class Bot:
                f"Strength {strength_bar(score)} {score}/100 ({label}). This is a score of how big the mispricing looks, "
                f"NOT a win chance.\n"
                f"BUY LIMIT: up to {limit * 100:.0f}c. This alert's price was {cost * 100:.0f}c (quote {qage:.1f}s old, "
-               f"sent {stamp()}). If the ask is already above {limit * 100:.0f}c when you open Kalshi, SKIP it, "
-               f"the move is mostly over.\n"
+               f"spotted {now_t - first:.1f}s before sending, sent {stamp()}). If the ask is already above "
+               f"{limit * 100:.0f}c when you open Kalshi, SKIP it, the move is mostly over.\n"
                f"Exit plan: stop at {stop * 100:.0f}c, or sooner if you get a SNIPE REVERSED alert.\n"
                f"{mins(secs)} left | spot ${spot:,.2f} vs strike ${strike:,.2f} ({spot - strike:+,.0f})\n"
                f"Snipe record: {self.ledger.snipe_record()}\n"
@@ -1680,13 +1691,18 @@ class Bot:
         rec = self.ledger
         if exit_bid >= target:
             self.auto_sell(tk, pos, m, "PAID")
+            pay_secs = now_t - pos["t"]                 # how long after the BUY alert the target was reached
             txt = (rec.snipe_record() if pos.get("graded") else
                    rec.record_snipe(tk, True, "paid", pos["strength"],
-                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid)))
+                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid), secs_to_pay=pay_secs))
+            fast = (f" That is too fast for most people to catch by hand (under {FAST_PAY_SECS}s)."
+                    if pay_secs < FAST_PAY_SECS else "")
+            print(f"[{stamp()}] SNIPE PAID {name} {tk}: target reached {pay_secs:.1f}s after the BUY alert (exit {exit_bid:.2f}, entry {cost:.2f})")
             notify(f"\U0001F4B0 {dot_of(name)} {LABEL} SNIPE PAID: SELL {name} now",
                    f"Exit ~{exit_bid * 100:.0f}c vs alert price {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
                    f"If you bought at the {pos.get('limit', cost) * 100:.0f}c limit instead: "
                    f"{(exit_bid - pos.get('limit', cost)) * 100:+.0f}c.\n"
+                   f"Reached the target {pay_secs:.0f}s after the BUY alert (sent {stamp()}).{fast}\n"
                    f"The market moved back toward the BTC model. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
             self.snipe_pos.pop(tk, None)
             return
