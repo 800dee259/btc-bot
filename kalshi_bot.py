@@ -589,6 +589,18 @@ def snipe_pnls(cost, limit, exit_bid=None, won=None):
     return one(cost), one(limit)
 
 
+def bankroll_sim(rets):
+    """Start with $1 and put the WHOLE balance on every snipe: a win multiplies the balance, a loss shrinks it.
+    If the balance drops under $1 it is topped back up to $1 (money added). Returns (balance, total put in, profit)."""
+    bal, put = 1.0, 1.0
+    for r in rets:
+        bal *= max(0.0, 1.0 + r)
+        if bal < 1.0:
+            put += 1.0 - bal
+            bal = 1.0
+    return bal, put, bal - put
+
+
 class Ledger:
     def __init__(self, api):
         self.api, self.lock = api, threading.Lock()
@@ -602,6 +614,7 @@ class Ledger:
         self.stop_n, self.stop_later_hit = 0, 0  # snipes stopped out / how many of those still reached the target afterwards
         self.call_pa, self.call_pm = [], []      # profit per contract on main calls: at the call price / at the max price
         self.snipe_pa, self.snipe_pl = [], []    # same for snipes: at the alert price / at the max price
+        self.snipe_ra, self.snipe_rl = [], []    # return on a $1 stake per snipe: at the alert price / at the max price
         self.pnl, self.bm, self.bk, self.nb = [], 0.0, 0.0, 0
         try:
             with open(CALIB_LOG) as f:
@@ -625,6 +638,9 @@ class Ledger:
                     if r.get("snipe_pnl_alert") is not None and r.get("snipe_pnl_limit") is not None:
                         self.snipe_pa.append(r["snipe_pnl_alert"])
                         self.snipe_pl.append(r["snipe_pnl_limit"])
+                    if r.get("snipe_ret_alert") is not None and r.get("snipe_ret_limit") is not None:
+                        self.snipe_ra.append(r["snipe_ret_alert"])
+                        self.snipe_rl.append(r["snipe_ret_limit"])
                     if r.get("call_pnl_alert") is not None and r.get("call_pnl_max") is not None:
                         self.call_pa.append(r["call_pnl_alert"])
                         self.call_pm.append(r["call_pnl_max"])
@@ -662,7 +678,7 @@ class Ledger:
                              "scalp_hit": 1 if hit else 0, "how": how})
         return txt
 
-    def record_snipe(self, tk, hit, how, strength=None, pnl_alert=None, pnl_limit=None, secs_to_pay=None):
+    def record_snipe(self, tk, hit, how, strength=None, pnl_alert=None, pnl_limit=None, secs_to_pay=None, cost=None, limit=None):
         """Log a finished snipe (graded by profit at exit, or by settlement). Returns record text.
         pnl_alert / pnl_limit = profit per contract if bought at the alert price / at the max price."""
         with self.lock:
@@ -676,6 +692,9 @@ class Ledger:
             if pnl_alert is not None and pnl_limit is not None:
                 self.snipe_pa.append(pnl_alert)
                 self.snipe_pl.append(pnl_limit)
+                if cost and limit:               # what $1 put on this snipe would have made or lost
+                    self.snipe_ra.append(pnl_alert / cost)
+                    self.snipe_rl.append(pnl_limit / limit)
             txt = self.snipe_record()
         rec = {"t": datetime.now(timezone.utc).isoformat(), "market": tk,
                "snipe_hit": 1 if hit else 0, "how": how, "strength": strength}
@@ -683,6 +702,8 @@ class Ledger:
             rec["secs_to_pay"] = round(secs_to_pay, 1)
         if pnl_alert is not None and pnl_limit is not None:
             rec["snipe_pnl_alert"], rec["snipe_pnl_limit"] = round(pnl_alert, 4), round(pnl_limit, 4)
+            if cost and limit:
+                rec["snipe_ret_alert"], rec["snipe_ret_limit"] = round(pnl_alert / cost, 4), round(pnl_limit / limit, 4)
         log_line(CALIB_LOG, rec)
         return txt
 
@@ -695,6 +716,17 @@ class Ledger:
         if self.snipe_paid:
             base += f" | paid within {FAST_PAY_SECS}s of the alert: {self.snipe_fast}/{self.snipe_paid}"
         if self.snipe_pa:
+            if self.snipe_ra:
+                won = sum(x for x in self.snipe_ra if x > 0)
+                lost = -sum(x for x in self.snipe_ra if x < 0)
+                wl = sum(x for x in self.snipe_rl if x > 0)
+                ll = -sum(x for x in self.snipe_rl if x < 0)
+                base += (f" | TOTAL if you put $1 on every snipe (bought at the alert price): won ${won:.2f}, "
+                         f"lost ${lost:.2f}, net ${won - lost:+.2f} over {len(self.snipe_ra)} snipes "
+                         f"(at the max price: net ${wl - ll:+.2f})")
+                bal, put, prof = bankroll_sim(self.snipe_ra)
+                base += (f" | BANKROLL (start $1, whole balance on every snipe, wins stack on top, topped up to $1 if it dips under): "
+                         f"you can play with ${bal:,.2f} now, you've put in ${put:,.2f} total, profit ${prof:+,.2f}")
             base += (f" | avg per contract {sum(self.snipe_pa) / len(self.snipe_pa) * 100:+.1f}c at alert price, "
                      f"{sum(self.snipe_pl) / len(self.snipe_pl) * 100:+.1f}c at max price (n={len(self.snipe_pa)})")
         if n < SNIPE_PROOF_N:
@@ -800,7 +832,8 @@ class Ledger:
         if open_snipe and not open_snipe.get("graded"):      # already graded at the time check? then the round's end doesn't matter
             nhit = (open_snipe["name"] == "UP") == (y == 1.0)
             sp_a, sp_l = snipe_pnls(open_snipe["cost"], open_snipe.get("limit", open_snipe["cost"]), won=nhit)
-            ntxt = self.record_snipe(tk, nhit, "settlement", open_snipe.get("strength"), sp_a, sp_l)
+            ntxt = self.record_snipe(tk, nhit, "settlement", open_snipe.get("strength"), sp_a, sp_l,
+                                     cost=open_snipe["cost"], limit=open_snipe.get("limit", open_snipe["cost"]))
             lines.append(f"{mark(nhit)} Snipe held to settlement: {dot_of(open_snipe['name'])} {open_snipe['name']} "
                          f"{'WON' if nhit else 'LOST'} (ended {result.upper()})\nSnipes: {ntxt}")
         with self.lock:
@@ -1698,7 +1731,7 @@ class Bot:
             pay_secs = now_t - pos["t"]                 # how long after the BUY alert the target was reached
             txt = (rec.snipe_record() if pos.get("graded") else
                    rec.record_snipe(tk, True, "paid", pos["strength"],
-                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid), secs_to_pay=pay_secs))
+                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid), secs_to_pay=pay_secs, cost=cost, limit=pos.get("limit", cost)))
             fast = (f" That is too fast for most people to catch by hand (under {FAST_PAY_SECS}s)."
                     if pay_secs < FAST_PAY_SECS else "")
             print(f"[{stamp()}] SNIPE PAID {name} {tk}: target reached {pay_secs:.1f}s after the BUY alert (exit {exit_bid:.2f}, entry {cost:.2f})")
@@ -1722,7 +1755,8 @@ class Bot:
             self.snipe_shadow[tk] = {"name": name, "cost": cost, "target": target, "hit": False}   # keep watching: does it still reach the target?
             txt = (rec.snipe_record() if pos.get("graded") else
                    rec.record_snipe(tk, False, "stop", pos["strength"],
-                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid)))
+                                    *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid),
+                                    cost=cost, limit=pos.get("limit", cost)))
             notify(f"\U0001F6D1 {dot_of(name)} {LABEL} SNIPE STOP: SELL {name}",
                    f"Exit ~{exit_bid * 100:.0f}c vs entry {cost * 100:.0f}c ({pnl * 100:+.0f}c per contract). "
                    f"The price fell {drop * 100:.0f}c and the BTC model no longer backs {name}. Cut it. {mins(secs)} left.\nSnipes: {txt}. Alert only.")
@@ -1774,7 +1808,8 @@ class Bot:
                 # exit price (by profit). Where the round later ends does not change the snipe record.
                 pos["graded"] = True
                 g_txt = rec.record_snipe(tk, pnl > 0, "timecheck", pos["strength"],
-                                         *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid))
+                                         *snipe_pnls(cost, pos.get("limit", cost), exit_bid=exit_bid),
+                                         cost=cost, limit=pos.get("limit", cost))
                 graded_note = (f"\nSnipe record: closed at ~{exit_bid * 100:.0f}c ({pnl * 100:+.0f}c vs entry) = "
                                f"{'WIN' if pnl > 0 else 'LOSS'}. Where the round ends doesn't change it.\nSnipes: {g_txt}")
             if fair_now is not None and fair_now < flip_fair:
