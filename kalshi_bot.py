@@ -589,18 +589,6 @@ def snipe_pnls(cost, limit, exit_bid=None, won=None):
     return one(cost), one(limit)
 
 
-def bankroll_sim(rets):
-    """Start with $1 and put the WHOLE balance on every snipe: a win multiplies the balance, a loss shrinks it.
-    If the balance drops under $1 it is topped back up to $1 (money added). Returns (balance, total put in, profit)."""
-    bal, put = 1.0, 1.0
-    for r in rets:
-        bal *= max(0.0, 1.0 + r)
-        if bal < 1.0:
-            put += 1.0 - bal
-            bal = 1.0
-    return bal, put, bal - put
-
-
 class Ledger:
     def __init__(self, api):
         self.api, self.lock = api, threading.Lock()
@@ -721,12 +709,9 @@ class Ledger:
                 lost = -sum(x for x in self.snipe_ra if x < 0)
                 wl = sum(x for x in self.snipe_rl if x > 0)
                 ll = -sum(x for x in self.snipe_rl if x < 0)
-                base += (f" | TOTAL if you put $1 on every snipe (bought at the alert price): won ${won:.2f}, "
+                base += (f" | TOTAL if you put a flat $1 on every snipe (bought at the alert price): won ${won:.2f}, "
                          f"lost ${lost:.2f}, net ${won - lost:+.2f} over {len(self.snipe_ra)} snipes "
                          f"(at the max price: net ${wl - ll:+.2f})")
-                bal, put, prof = bankroll_sim(self.snipe_ra)
-                base += (f" | BANKROLL (start $1, whole balance on every snipe, wins stack on top, topped up to $1 if it dips under): "
-                         f"you can play with ${bal:,.2f} now, you've put in ${put:,.2f} total, profit ${prof:+,.2f}")
             base += (f" | avg per contract {sum(self.snipe_pa) / len(self.snipe_pa) * 100:+.1f}c at alert price, "
                      f"{sum(self.snipe_pl) / len(self.snipe_pl) * 100:+.1f}c at max price (n={len(self.snipe_pa)})")
         if n < SNIPE_PROOF_N:
